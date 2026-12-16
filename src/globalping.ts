@@ -12,6 +12,9 @@ export function measurementRequest(target: string, healthUrl: string, reuse?: { 
       request: { method: "GET", host: health.hostname, path: health.pathname, headers: { "Cache-Control": "no-cache" } } },
   };
 }
+export class LimitsForbiddenError extends Error {
+  constructor() { super("Globalping HTTP 403 on GET /limits"); }
+}
 export class RateLimitError extends Error {
   retryAt: number;
   constructor(retryAt: number) { super("Globalping HTTP 429; waiting for the provider reset time"); this.retryAt = retryAt; }
@@ -32,7 +35,11 @@ export class Globalping {
       await response.body?.cancel(); throw new RateLimitError(retryAt);
     }
     if (response.status === 304) { await response.body?.cancel(); return { notModified: true, etag }; }
-    if (!response.ok) { await response.body?.cancel(); throw new Error(`Globalping HTTP ${response.status}`); }
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (path === "/limits" && response.status === 403) throw new LimitsForbiddenError();
+      throw new Error(`Globalping HTTP ${response.status} on ${init.method ?? "GET"} ${path}`);
+    }
     const text = await readLimitedText(response, "Globalping");
     try { return { data: JSON.parse(text), etag: response.headers.get("etag") ?? undefined }; }
     catch { throw new Error("Globalping invalid JSON"); }

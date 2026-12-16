@@ -149,6 +149,11 @@ export class StateStore {
     return (await this.query(`SELECT body FROM probe_rounds WHERE line IN (${LINE_IDS_SQL}) AND started_at>=? ORDER BY started_at DESC,rowid LIMIT 100`, [now - POLICY.evidenceMaxAgeMs]))
       .map(row => JSON.parse(row.body));
   }
+  async hasMeasurementSince(since: number): Promise<boolean> {
+    const rows = await this.query(`SELECT 1 FROM probe_rounds WHERE line IN (${LINE_IDS_SQL})
+      AND started_at>=? AND status='measured' LIMIT 1`, [since]);
+    return rows.length > 0;
+  }
   async latestRounds(now: number): Promise<Round[]> {
     // Decisions need the latest two rounds per line, including partial rounds that break a streak.
     // Filter in D1 so every Cron does not parse six hours of full per-probe diagnostics.

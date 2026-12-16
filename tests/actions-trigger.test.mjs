@@ -72,6 +72,28 @@ test("API refusal or ambiguous acceptance never retries or exposes upstream bodi
   await assert.rejects(dispatchTask(env, "sync", at, { fetcher: async () => Response.json({ ...run, html_url: "https://github.com/other/repo/actions/runs/123" }) }), /identity was not verified/);
 });
 
+test("scheduled failures keep the cron and safe GitHub diagnostics without retrying or hiding the error", async () => {
+  const nativeFetch = globalThis.fetch, log = console.error;
+  const messages = [];
+  try {
+    console.error = message => messages.push(JSON.parse(message));
+    for (const [reply, expected] of [
+      [() => new Response("private body", { status: 503, headers: { "x-github-request-id": "ABCD:1234" } }), /HTTP 503 .*ABCD:1234/],
+      [() => { throw new DOMException("private details", "TimeoutError"); }, /timeout/],
+      [() => { throw new TypeError("private request"); }, /network error/],
+      [() => new Response("private body"), /identity was not verified/],
+    ]) {
+      let calls = 0;
+      globalThis.fetch = async () => { calls++; return reply(); };
+      await assert.rejects(worker.scheduled({ cron: CLOCK_CRONS.probe, scheduledTime: at }, env), expected);
+      const record = messages.at(-1);
+      assert.equal(calls, 1); assert.equal(record.cron, CLOCK_CRONS.probe);
+      assert.equal(record.scheduledAt, new Date(at).toISOString()); assert.match(record.error, expected);
+      assert.doesNotMatch(JSON.stringify(record), /private|test-trigger-token/);
+    }
+  } finally { globalThis.fetch = nativeFetch; console.error = log; }
+});
+
 test("active validation is authenticated and cannot request an unfrozen publication", async () => {
   const nativeFetch = globalThis.fetch; let calls = 0;
   try {

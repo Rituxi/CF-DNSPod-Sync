@@ -1,13 +1,13 @@
 import { POLICY, DNS_CONFIG } from "./config.ts";
 import { StateStore, LeaseLostError, type StateDatabase, type Round } from "./state.ts";
-import { Globalping, measurementRequest, RateLimitError } from "./globalping.ts";
-import { summarizeMeasurement, comparable, focusedSamples } from "./measurement.ts";
+import { Globalping, measurementRequest, RateLimitError, LimitsForbiddenError } from "./globalping.ts";
+import { summarizeMeasurement, comparable, focusedSamples, CARRIERS } from "./measurement.ts";
 import { type Fetcher } from "./network.ts";
 export { measurementRequest } from "./globalping.ts";
 export { summarizeMeasurement, CARRIERS } from "./measurement.ts";
 export interface ProbeEnv { TARGET_RECORD: string; HEALTH_URL: string; PROBE_MODE: "observe" | "paused"; STATE?: StateDatabase }
 export async function runRemoteProbe(env: ProbeEnv, options: {
-  fetcher?: Fetcher; sleep?: (ms: number) => Promise<void>; now?: () => number; store?: StateStore;
+  fetcher?: Fetcher; sleep?: (ms: number) => Promise<void>; now?: () => number; store?: StateStore; scheduled?: boolean;
 } = {}) {
   if (!["observe", "paused"].includes(env.PROBE_MODE) || env.TARGET_RECORD !== DNS_CONFIG.domain) throw new Error("Invalid independent probe configuration");
   if (env.PROBE_MODE === "paused") return { status: "paused", dnsWrites: false };
@@ -46,7 +46,11 @@ export async function runRemoteProbe(env: ProbeEnv, options: {
     requireLeaseTime();
     const baseline = await api.create(targets[0], env.HEALTH_URL);
     round.allocations.push(baseline); round.requestedTests += baseline.count;
-    for (const target of targets.slice(1)) {
+    // Reused measurements cannot add probes missing from the initial allocation.
+    const minimum = POLICY.probesPerCarrier * (line === "DEFAULT" ? CARRIERS.length : 1);
+    const insufficient = baseline.count < minimum;
+    if (insufficient) round.errors.push({ target: baseline.target, error: "insufficient-carrier-coverage" });
+    for (const target of insufficient ? [] : targets.slice(1)) {
       requireLeaseTime();
       try { const job = await api.create(target, env.HEALTH_URL, baseline); round.allocations.push(job); round.requestedTests += job.count; }
       catch (error) {
@@ -87,11 +91,19 @@ export async function runRemoteProbe(env: ProbeEnv, options: {
     }
     jobs.forEach(job => round!.errors.push({ target: job.target, error: "Result pending after bounded polling; not a target failure" }));
     const baselineReport = round.reports.find(report => report.target === targets[0]), currentReport = round.reports.find(report => report.target === state.record.Value);
-    const validForLine = !round.errors.length && round.reports.length === targets.length && !!baselineReport && !!currentReport &&
-      round.reports.every(report => comparable([baselineReport, currentReport, report], line).ok);
+    if (!round.errors.length && baselineReport && currentReport) {
+      for (const report of round.reports) {
+        const comparison = comparable([baselineReport, currentReport, report], line);
+        if (!comparison.ok) {
+          round.errors.push({ target: "measurement-system", error: comparison.reason });
+          break;
+        }
+      }
+    }
+    const validForLine = !round.errors.length && round.reports.length === targets.length && !!baselineReport && !!currentReport;
     round.status = validForLine ? "measured" : "partial"; round.completedAt = now(); round.apiCalls = api.calls;
     await store.saveRound(round, allocation.owner, now());
-    if (validForLine && currentReport && baselineReport && comparable([baselineReport, currentReport, currentReport], line).ok) {
+    if (validForLine && currentReport) {
       const rows = focusedSamples(currentReport, line);
       if (rows.filter(row => !row.ok).length > rows.length / 2) {
         const previous = (await store.latestRounds(startedAt)).find(previous => previous.id !== round!.id && previous.line === line && previous.baselineVersion === state.version);
@@ -99,7 +111,7 @@ export async function runRemoteProbe(env: ProbeEnv, options: {
         if (!report || focusedSamples(report, line).filter(row => !row.ok).length <= focusedSamples(report, line).length / 2) await store.prioritize(line, startedAt);
       }
     }
-    return { ...round, healthUrl: env.HEALTH_URL, scope: "same-round-public-metadata-cohort", validForLine,
+    return { ...round, reason: round.errors[0]?.error, healthUrl: env.HEALTH_URL, scope: "same-round-public-metadata-cohort", validForLine,
       stableProbeIdsAvailable: false, stateCalls: store.calls - startingStateCalls + 1, countedSubrequests: api.calls + store.calls - startingStateCalls + 1, dnsWrites: false };
   } catch (error) {
     if (error instanceof RateLimitError) await store.backoff(error.retryAt);
@@ -111,6 +123,13 @@ export async function runRemoteProbe(env: ProbeEnv, options: {
       }
       return { ...round, apiCalls: api.calls, stateCalls: store.calls - startingStateCalls + 1,
         countedSubrequests: api.calls + store.calls - startingStateCalls + 1, dnsWrites: false };
+    }
+    if (error instanceof LimitsForbiddenError && options.scheduled) {
+      // Only tolerate an isolated preflight denial within one rotation. No claim, charge or retry.
+      const since = (Math.floor(startedAt / POLICY.slotMs) - POLICY.rotation.length + 1) * POLICY.slotMs;
+      if (await store.hasMeasurementSince(since)) {
+        return { status: "held", line, reason: "provider-limits-forbidden", requestedTests: 0, dnsWrites: false };
+      }
     }
     if (error instanceof RateLimitError) return { status: "held", line, reason: "provider-rate-limit", retryAt: error.retryAt, dnsWrites: false };
     throw error;

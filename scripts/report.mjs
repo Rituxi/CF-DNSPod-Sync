@@ -28,7 +28,9 @@ export async function outputResult(kind, result) {
   console.log(JSON.stringify(summary, null, 2));
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY,
     `### ${kind}\n\n\`\`\`json\n${JSON.stringify(summary, null, 2)}\n\`\`\`\n`);
-  if (result.status === "partial" || result.sourceError || result.sources?.some(source => source.status === "unavailable")) {
+  if (result.reason === "provider-limits-forbidden") {
+    console.log("::warning::Globalping HTTP 403 on GET /limits. No tests started. Waiting for the next scheduled probe.");
+  } else if (result.status === "partial" || result.sourceError || result.sources?.some(source => source.status === "unavailable")) {
     console.log("::warning::Collection was incomplete; inspect the summary. Existing DNS is retained unless a separately verified update is reported.");
   }
 }

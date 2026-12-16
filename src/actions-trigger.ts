@@ -10,10 +10,17 @@ export async function requestDispatch(token: string, task: TriggerTask, inputs: 
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json",
       "x-github-api-version": "2026-03-10", "user-agent": "cf-dnspod-actions-trigger/1.0" },
     body: JSON.stringify({ ref: "main", inputs }),
+  }).catch(error => {
+    const reason = error?.name === "TimeoutError" ? "timeout" : "network error";
+    throw new Error(`GitHub workflow dispatch ${reason}; acceptance unknown, no automatic retry`);
   });
-  if (response.status !== 200) { await response.body?.cancel(); throw new Error(`GitHub workflow dispatch HTTP ${response.status}; no automatic retry`); }
-  const result = await response.json() as { workflow_run_id?: number; html_url?: string };
-  if (!Number.isSafeInteger(result.workflow_run_id) || result.workflow_run_id! <= 0 ||
+  if (response.status !== 200) {
+    const requestId = response.headers.get("x-github-request-id");
+    await response.body?.cancel();
+    throw new Error(`GitHub workflow dispatch HTTP ${response.status}${requestId ? ` (request ${requestId})` : ""}; no automatic retry`);
+  }
+  const result = await response.json().catch(() => null) as { workflow_run_id?: number; html_url?: string } | null;
+  if (!result || !Number.isSafeInteger(result.workflow_run_id) || result.workflow_run_id! <= 0 ||
     result.html_url !== `https://github.com/${REPOSITORY}/actions/runs/${result.workflow_run_id}`) {
     throw new Error("GitHub accepted a dispatch but its run identity was not verified; no automatic retry");
   }
@@ -41,7 +48,14 @@ export async function onClock(event: { cron: string; scheduledTime: number }, en
 }
 export default {
   async scheduled(event: { cron: string; scheduledTime: number }, env: TriggerEnv): Promise<void> {
-    console.log(JSON.stringify({ event: "actions-clock", ...await onClock(event, env) }));
+    const start = Date.now();
+    try {
+      console.log(JSON.stringify({ event: "actions-clock", ...await onClock(event, env) }));
+    } catch (error) {
+      console.error(JSON.stringify({ event: "actions-clock-failed", cron: event.cron, scheduledAt: new Date(event.scheduledTime).toISOString(),
+        elapsedMs: Date.now() - start, error: error instanceof Error ? error.message : "Dispatch failed" }));
+      throw error;
+    }
   },
   async fetch(request: Request, env: TriggerEnv): Promise<Response> {
     const path = new URL(request.url).pathname;

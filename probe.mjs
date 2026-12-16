@@ -9,7 +9,7 @@ try {
   if (process.env.REQUIRE_PUBLICATION_FROZEN === "true" && !(await new StateStore(STATE).control()).frozen) {
     throw new Error("Frozen validation requires publication to remain frozen");
   }
-  const result = await runRemoteProbe({ ...config.vars, STATE });
+  const result = await runRemoteProbe({ ...config.vars, STATE }, { scheduled: process.env.TRIGGER_SOURCE === "cloudflare-cron" });
   result.stateUsage = STATE.usage;
   if (typeof result.countedSubrequests === "number") result.countedSubrequests += STATE.usage.metadataRequests;
   await mkdir(new URL("./.local/", import.meta.url), { recursive: true });

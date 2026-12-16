@@ -80,6 +80,7 @@ test("missing actual probes, changed cohort and offline probes cannot win", asyn
   for (const options of [{ counts: { CT: 3, CU: 2, CM: 3 } }, { changedCity: true }, { offline: true }]) {
     const f = await fixture(options);
     try { const result = await runRemoteProbe(env, f); assert.equal(result.status, "partial");
+      assert.equal(result.reason, options.counts ? "insufficient-carrier-coverage" : options.changedCity ? "cohort-distribution-changed" : "collection-issue");
       const state = lineState(); assert.equal(decideLine(state, [round(state, 0, { current: { failures: { CU: 1 } } }), result], now + 60_000).kind, "hold"); }
     finally { f.d.close(); }
   }
@@ -99,6 +100,54 @@ test("client polling waits for slow jobs, stops within quota, and uses ETags wit
     assert.equal(pending.calls.filter(call => call.url.includes("/measurements/")).length, POLICY.maxPollRequests);
     assert.ok(pending.calls.some(call => call.init.headers?.["if-none-match"])); assert.ok(result.countedSubrequests <= 50); }
   finally { pending.d.close(); }
+});
+test("a scheduled limits 403 holds only with recent usable evidence and leaves the next slot unclaimed", async () => {
+  const f = await fixture();
+  try {
+    const denied = { ...f, scheduled: true, fetcher: async url => {
+      assert.ok(url.endsWith("/limits"));
+      return new Response("private upstream details", { status: 403 });
+    } };
+    await assert.rejects(runRemoteProbe(env, denied), /403/);
+    await seed(f.store, allStates(), [round(lineState(), 1, { round: { status: "partial" } }),
+      round(lineState("CT"), 0, { startedAt: now - 4 * POLICY.slotMs })]);
+    await assert.rejects(runRemoteProbe(env, denied), /403/);
+    await seed(f.store, allStates(), [round(lineState("CM"), 1)]);
+    await assert.rejects(runRemoteProbe(env, { ...denied, scheduled: false }), /403/);
+    const before = await f.store.control();
+    const result = await runRemoteProbe(env, denied);
+    assert.equal(result.status, "held"); assert.equal(result.reason, "provider-limits-forbidden");
+    assert.equal(result.requestedTests, 0); assert.equal(result.dnsWrites, false);
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+    assert.deepEqual(await f.store.control(), before);
+    assert.equal((await runRemoteProbe(env, f)).status, "measured");
+    await assert.rejects(runRemoteProbe(env, { ...denied, now: () => now + POLICY.slotMs,
+      fetcher: async () => new Response(null, { status: 401 }) }), /401/);
+  } finally { f.d.close(); }
+});
+test("a measurement API 403 remains a partial round and cannot become a skipped limits check", async () => {
+  const f = await fixture();
+  try {
+    await seed(f.store, allStates(), [round(lineState(), 1)]);
+    const result = await runRemoteProbe(env, { ...f, scheduled: true, fetcher: async (url, init) =>
+      init.method === "POST" ? new Response("private", { status: 403 }) : f.fetcher(url, init) });
+    assert.equal(result.status, "partial");
+    assert.equal(result.errors[0].error, "Globalping HTTP 403 on POST /measurements");
+    assert.equal((await f.store.rounds(now))[0].status, "partial");
+  } finally { f.d.close(); }
+});
+test("a short default allocation collects the baseline only and records an unusable round", async () => {
+  const f = await fixture({ counts: { CT: 3, CU: 2, CM: 3 } });
+  try {
+    await f.store.prioritize("DEFAULT", now);
+    const result = await runRemoteProbe(env, f);
+    assert.equal(result.status, "partial"); assert.equal(result.validForLine, false);
+    assert.equal(result.requestedTests, 8); assert.equal(f.jobs.size, 1);
+    assert.equal(result.reports.length, 1); assert.equal(result.reason, "insufficient-carrier-coverage");
+    const [saved] = await f.store.rounds(now + POLICY.slotMs);
+    assert.equal(saved.status, "partial"); assert.equal(saved.errors[0].error, result.reason);
+    assert.equal((await runRemoteProbe(env, f)).reason, "round-already-claimed");
+  } finally { f.d.close(); }
 });
 test("limits and 429 persist backoff with no tight retries or paid authentication", async () => {
   for (const options of [{ remaining: 40 }, { limit429: true }, { create429: true }]) {
