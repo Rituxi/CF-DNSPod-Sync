@@ -14,6 +14,8 @@
 | D1 `cf-dnspod-state` | 原有候选、权威快照、测量历史、冻结、租约、预算及切换审计 | 新账户专库，保留原历史 |
 | `cf-ipv4-test` | 独立 `https://probe.luroo.dpdns.org/health`，提供固定正确 JSON | 无 Cron |
 
+2026-12-27 已在 `luroo.dpdns.org` 站点启用 `cf_probe_routes_v1`，只匹配 `probe.luroo.dpdns.org`。探测入口保留 `GET /health` 和 `HEAD /health`，不对探针按 IP 限流。变更探测地址时核对该规则，回退时只暂停这一条。`workers.dev` 上的定时触发器不经过此规则。
+
 GitHub 服务器负责抓取和调度，三网测速发生在真实运营商探针上。两个旧后台 Worker 已删除；业务工作流只接受 `workflow_dispatch`，定时入口统一由轻量 Worker 负责，保持 30/15 分钟频率。实际启动时间可能因 Cloudflare 投递或 GitHub 排队而后移。
 
 配置与代码边界：
